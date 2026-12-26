@@ -20,6 +20,8 @@ import patch_lk_init_boot as patcher
 DEFAULT_LK = Path("/home/rapli/Documents/TECNO-KJ7-SRC/device/tecno/kj7/prebuilt-images/lk.img")
 
 EXPECTED_LK_TARGETS = {
+    0x04D44,  # fastboot_publish
+    0x06460,  # publish_attributes
     0x09B6C,  # get_header_version
     0x09FE4,  # get_boot_ramdisk_addr
     0x0A13C,  # get_boot_ramdisk_size
@@ -67,6 +69,15 @@ def main() -> int:
     assert blob == dev["stub"], "Embedded stub bytes differ from freshly assembled src/init_boot_stub.S!"
     assert syms["hook_get_ramdisk_size"] == dev["hook_size_entry"]
     assert syms["hook_copy_generic_ramdisk"] == dev["hook_copy_entry"]
+    assert syms["hook_fastboot_publish"] == dev["hook_fb_entry"]
+    for var in (
+        b"has-slot:init_boot",
+        b"partition-size:init_boot_a",
+        b"partition-size:init_boot_b",
+        b"partition-type:init_boot_a",
+        b"partition-type:init_boot_b",
+    ):
+        assert var in blob, f"Missing fastboot variable string in stub: {var!r}"
     print(f"[PASS] Stub matches src/init_boot_stub.S byte-for-byte ({len(blob)} bytes)")
 
     with tempfile.TemporaryDirectory(prefix="test_lk_init_boot_") as tmp:
@@ -149,12 +160,17 @@ def main() -> int:
         for label, s, e in [
             ("hook #1", 0xCCD0, 0xCCD4),
             ("hook #2", 0xCEE4, 0xCF00),
+            ("hook #3", 0x59E8, 0x59EC),
         ]:
             dis_h = subprocess.check_output(
                 ["llvm-objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(e)}", str(elf_path)],
                 text=True,
             )
             assert "udf" not in dis_h and "<unknown>" not in dis_h
+            if label == "hook #3":
+                assert re.search(rf'\bbl\s+0x{dev["hook_fb_entry"]:x}\b', dis_h), (
+                    f"hook #3 does not branch to 0x{dev['hook_fb_entry']:x}:\n{dis_h}"
+                )
             print(f"[PASS] {label} disassembly clean:\n" + "\n".join("  " + l for l in dis_h.splitlines()[6:]))
 
     print("\nALL TESTS PASSED!")

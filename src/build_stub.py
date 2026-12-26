@@ -63,6 +63,7 @@ def build_stub() -> tuple[bytes, dict[str, int]]:
             if len(parts) >= 6 and parts[-1] in (
                 "hook_get_ramdisk_size",
                 "hook_copy_generic_ramdisk",
+                "hook_fastboot_publish",
                 "init_boot_probe",
                 "str_part_fmt",
             ):

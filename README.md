@@ -13,10 +13,11 @@ Currently supported target: `kj7` (**TECNO Spark 20 Pro+**, `MT6789`).
 
 Some MT6789 devices like the TECNO Spark 20 Pro+ (`KJ7`) ship with empty 8 MiB `init_boot_a` / `init_boot_b` GPT partitions, while their stock LK2 bootloader only loads `boot` and `vendor_boot`.
 
-`patch_lk_init_boot.py` injects a 692-byte position-independent AArch64 stub into LK2's executable `.text` padding cave (`lk+0x089940 .. lk+0x089bf4`) and hooks `boot_linux_from_storage()` so LK2:
+`patch_lk_init_boot.py` injects a 1,080-byte position-independent AArch64 stub into LK2's executable `.text` padding cave (`lk+0x089940 .. lk+0x089d78`) and hooks `boot_linux_from_storage()` and `fastboot_init()` so LK2:
 1. Probes `init_boot_<slot>` (`init_boot_a` / `init_boot_b`) for a valid Android boot header v3/v4 (`ANDROID!`) with a non-empty ramdisk that fits within both the partition and `LK_RAMDISK_SIZE` (`64 MiB`).
 2. When valid, streams the generic ramdisk from `init_boot_<slot>` in 64 KiB DMA-safe chunks immediately after `vendor_ramdisk` in RAM.
 3. When empty, missing, or invalid, **falls back automatically** to the stock `boot.img` ramdisk behavior.
+4. Publishes `has-slot:init_boot`, `partition-size:init_boot_{a,b}`, and `partition-type:init_boot_{a,b}` dynamically from GPT during `fastboot_init()`, enabling native `fastboot flash init_boot`, `fastboot flash --slot=all init_boot`, `fastboot erase init_boot`, and `fastboot getvar` support.
 
 ```mermaid
 flowchart LR
@@ -46,20 +47,29 @@ dd if=/dev/block/by-name/lk_b of=/sdcard/lk_b_backup.img
 
 # Flash via fastboot
 fastboot flash lk_a lk-initboot.img
+
+# After rebooting into patched LK2 fastboot:
+fastboot getvar has-slot:init_boot
+fastboot flash init_boot init_boot.img
+fastboot flash --slot=all init_boot init_boot.img
+fastboot erase init_boot
 ```
 
 ## KJ7 LK2 Hook Table
 
 | Address (relative to `lk`) | Purpose |
 | --- | --- |
+| `0x0059e8` | Hook #3 (`bl hook_fastboot_publish`, originally `bl 0x06460`) |
 | `0x00ccd0` | Hook #1 (`bl hook_get_ramdisk_size`, originally `bl 0x0a338`) |
 | `0x00cee4 .. 0x00cefc` | Hook #2 (`mov x0, x19; bl hook_copy_generic_ramdisk; 5x nop`) |
-| `0x089940 .. 0x089bf4` | Injected RX stub (`692` / `1728` bytes inside `.text` padding) |
+| `0x089940 .. 0x089d78` | Injected RX stub (`1080` / `1728` bytes inside `.text` padding) |
 
 ## Verified LK2 Symbols Used
 
 | Offset | Function |
 | --- | --- |
+| `0x04d44` | `fastboot_publish()` |
+| `0x06460` | `publish_attributes()` |
 | `0x09b6c` | `get_header_version()` |
 | `0x09fe4` | `get_boot_ramdisk_addr()` |
 | `0x0a13c` | `get_boot_ramdisk_size()` |

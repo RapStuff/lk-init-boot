@@ -3,6 +3,8 @@ OUTPUT_ARCH(aarch64)
 ENTRY(hook_get_ramdisk_size)
 
 /* Verified LK2 function offsets relative to lk payload base (0x0) */
+lk_fastboot_publish       = 0x04d44;
+lk_publish_attributes     = 0x06460;
 lk_get_header_version     = 0x09b6c;
 lk_get_boot_ramdisk_addr  = 0x09fe4;
 lk_get_boot_ramdisk_size  = 0x0a13c;

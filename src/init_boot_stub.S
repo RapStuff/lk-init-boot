@@ -255,6 +255,83 @@ init_boot_probe:
     .size init_boot_probe, .-init_boot_probe
 
 
+    .align 2
+    .global hook_fastboot_publish
+    .type hook_fastboot_publish, %function
+/*
+ * Wraps publish_attributes() called from fastboot_init() at lk+0x0059e8.
+ * Publishes has-slot:init_boot, partition-size:init_boot_{a,b}, and
+ * partition-type:init_boot_{a,b} dynamically from GPT so host `fastboot flash
+ * init_boot <img.img>`, `--slot=all`, `erase init_boot`, and `getvar` work.
+ */
+hook_fastboot_publish:
+    stp     x29, x30, [sp, #-0x50]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #0x10]
+    /* sp+0x20..0x3f: char sz_buf[32] */
+
+    bl      lk_publish_attributes
+
+    /* Probe init_boot_a */
+    adr     x0, str_ib_a
+    bl      lk_bio_open_by_label
+    cbz     x0, .Lfb_ret
+    ldr     x19, [x0, #0x20]        /* x19 = init_boot_a total_size */
+    bl      lk_bio_close
+
+    /* fastboot_publish("has-slot:init_boot", "yes") */
+    adr     x0, str_fb_has_slot
+    adr     x1, str_fb_yes
+    bl      lk_fastboot_publish
+
+    /* snprintf(sz_buf, 32, "%llx", x19) */
+    add     x0, sp, #0x20
+    mov     x1, #32
+    adr     x2, str_fb_hex
+    mov     x3, x19
+    bl      lk_snprintf
+
+    adr     x0, str_fb_sz_a
+    add     x1, sp, #0x20
+    bl      lk_fastboot_publish
+
+    adr     x0, str_fb_type_a
+    adr     x1, str_fb_raw
+    bl      lk_fastboot_publish
+
+    /* Probe init_boot_b */
+    adr     x0, str_ib_b
+    bl      lk_bio_open_by_label
+    cbz     x0, .Lfb_log
+    ldr     x20, [x0, #0x20]        /* x20 = init_boot_b total_size */
+    bl      lk_bio_close
+
+    add     x0, sp, #0x20
+    mov     x1, #32
+    adr     x2, str_fb_hex
+    mov     x3, x20
+    bl      lk_snprintf
+
+    adr     x0, str_fb_sz_b
+    add     x1, sp, #0x20
+    bl      lk_fastboot_publish
+
+    adr     x0, str_fb_type_b
+    adr     x1, str_fb_raw
+    bl      lk_fastboot_publish
+
+.Lfb_log:
+    adr     x0, str_fb_active
+    mov     x1, x19
+    bl      lk_dprintf
+
+.Lfb_ret:
+    ldp     x19, x20, [sp, #0x10]
+    ldp     x29, x30, [sp], #0x50
+    ret
+    .size hook_fastboot_publish, .-hook_fastboot_publish
+
+
     .section .rodata, "a", %progbits
 str_part_fmt:
     .asciz  "init_boot%s"
@@ -262,3 +339,25 @@ str_magic:
     .ascii  "ANDROID!"
 str_active:
     .asciz  "[init_boot] active: rd=0x%x total=0x%x\n"
+str_ib_a:
+    .asciz  "init_boot_a"
+str_ib_b:
+    .asciz  "init_boot_b"
+str_fb_has_slot:
+    .asciz  "has-slot:init_boot"
+str_fb_sz_a:
+    .asciz  "partition-size:init_boot_a"
+str_fb_sz_b:
+    .asciz  "partition-size:init_boot_b"
+str_fb_type_a:
+    .asciz  "partition-type:init_boot_a"
+str_fb_type_b:
+    .asciz  "partition-type:init_boot_b"
+str_fb_yes:
+    .asciz  "yes"
+str_fb_raw:
+    .asciz  "raw"
+str_fb_hex:
+    .asciz  "%llx"
+str_fb_active:
+    .asciz  "[init_boot] fastboot published (sz=0x%llx)\n"
