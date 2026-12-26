@@ -1,47 +1,21 @@
 # lk-init-boot
 
-Binary patcher for **Fenrir-patched** Transsion MediaTek AArch64 **LK2** bootloader images that adds native Android 13+ **`init_boot`** (`init_boot_a` / `init_boot_b`) support — both at **boot time** (loading the generic ramdisk from `init_boot_<slot>`) and in **fastboot mode** (publishing slot, size, and type metadata for `fastboot flash` / `erase` / `getvar`).
+Binary patcher for Fenrir-patched Transsion MediaTek AArch64 LK2 bootloader images. It adds Android 13+ `init_boot` (`init_boot_a` / `init_boot_b`) support at boot time (loading the generic ramdisk from `init_boot_<slot>`) and in fastboot mode (publishing slot, size, and partition type variables so `fastboot flash`, `fastboot erase`, and `fastboot getvar` work on `init_boot`).
 
-Currently supported target:
+Supported targets:
 
 | Key | Device | SoC | Bootloader |
 | --- | --- | --- | --- |
-| `kj7` | TECNO Spark 20 Pro+ (`TECNO-KJ7`) | MediaTek Helio G99 Ultimate (`MT6789`) | AArch64 LK2 |
+| `kj7` | TECNO Spark 20 Pro+ (`TECNO-KJ7`) | MediaTek MT6789 (Helio G99) | AArch64 LK2 |
 
 > [!WARNING]
-> **DWYOR (Do With Your Own Risk).** Modifying and flashing bootloader (`lk_a` / `lk_b`) partitions can brick your device if flashed to the wrong slot or used on an incompatible bootloader build. Always keep verified backups of both `lk_a` and `lk_b` before flashing.
+> **DWYOR (Do With Your Own Risk).** Modifying and flashing bootloader partitions (`lk_a` / `lk_b`) can brick the device if flashed to the wrong slot or used on an incompatible build. Back up both `lk_a` and `lk_b` before flashing.
 >
-> You **must** patch your `lk` image with [Fenrir](https://github.com/RapliVx/fenrir.git) first before using this tool. Stock RSA-signed `lk` images are rejected automatically. Compatible with [Tachikoma](https://github.com/RapliVx/Tachikoma.git) (the fastboot-key hook region at `lk+0x00a678..0x00a698` is never touched).
+> Patch your `lk` image with [Fenrir](https://github.com/RapliVx/fenrir.git) before running this tool. Stock RSA-signed `lk` images are rejected. [Tachikoma](https://github.com/RapliVx/Tachikoma.git) is compatible because `lk+0x00a678..0x00a698` stays untouched.
 
----
+## Why KJ7 needs this
 
-## Table of Contents
-
-- [Background & Motivation](#background--motivation)
-- [Prerequisites & Ecosystem Compatibility](#prerequisites--ecosystem-compatibility)
-- [Technical Architecture & How It Works](#technical-architecture--how-it-works)
-  - [LK2 Memory Layout & RX Code Cave (KJ7)](#lk2-memory-layout--rx-code-cave-kj7)
-  - [Part 1 — Boot-Time `init_boot` Ramdisk Loading](#part-1--boot-time-init_boot-ramdisk-loading)
-  - [Part 2 — Fastboot `init_boot` Support](#part-2--fastboot-init_boot-support)
-- [Repository Structure](#repository-structure)
-- [Usage, Flashing & Rollback](#usage-flashing--rollback)
-  - [CLI Usage](#cli-usage)
-  - [Built-in Safety Guards](#built-in-safety-guards)
-  - [Step-by-Step Flashing Guide](#step-by-step-flashing-guide)
-  - [Rollback & Recovery](#rollback--recovery)
-- [KJ7 Reference Tables](#kj7-reference-tables)
-  - [Hook Table](#hook-table)
-  - [Injected Stub Entry Points](#injected-stub-entry-points)
-  - [Verified LK2 Symbols](#verified-lk2-symbols)
-- [Building from Source & Automated Verification](#building-from-source--automated-verification)
-- [Porting to Other MediaTek LK2 Devices](#porting-to-other-mediatek-lk2-devices)
-- [Credits & License](#credits--license)
-
----
-
-## Background & Motivation
-
-Starting with Android 13 (GKI 2.0), the generic ramdisk was separated from `boot` into a dedicated **`init_boot`** partition:
+Starting with Android 13 (GKI 2.0), the generic ramdisk moved out of `boot` into `init_boot`:
 
 | Partition | Contents |
 | --- | --- |
@@ -49,64 +23,57 @@ Starting with Android 13 (GKI 2.0), the generic ramdisk was separated from `boot
 | `init_boot` | Generic Android first-stage ramdisk (`ramdisk.cpio`) |
 | `vendor_boot` | Vendor ramdisk, vendor bootconfig, and DTB |
 
-Some MT6789 devices like the **TECNO Spark 20 Pro+ (`KJ7`)** ship with empty 8 MiB `init_boot_a` (`/dev/block/sdc33`) and `init_boot_b` (`/dev/block/sdc55`) GPT partitions left unused by stock firmware. However, the stock LK2 bootloader:
+The TECNO Spark 20 Pro+ (`KJ7`) ships with empty 8 MiB `init_boot_a` (`/dev/block/sdc33`) and `init_boot_b` (`/dev/block/sdc55`) GPT partitions that stock firmware ignores. Its stock LK2 bootloader has two limitations:
 
-1. Only loads the generic ramdisk from `boot_<slot>`, ignoring `init_boot_<slot>`.
-2. Does **not** publish `has-slot:init_boot`, `partition-size:init_boot_{a,b}`, or `partition-type:init_boot_{a,b}` in fastboot mode, causing host `fastboot flash init_boot <img.img>` to fail.
+1. It only reads the generic ramdisk from `boot_<slot>` and skips `init_boot_<slot>`.
+2. It does not publish `has-slot:init_boot`, `partition-size:init_boot_{a,b}`, or `partition-type:init_boot_{a,b}` in fastboot mode, so `fastboot flash init_boot <img.img>` fails on the host.
 
-`lk-init-boot` bridges both gaps without breaking compatibility with legacy images:
+With this patch applied, LK2 uses `init_boot_<slot>` whenever it holds a valid Android boot header v3/v4 ramdisk (allowing a pure GKI `boot.img` with only the kernel). If `init_boot_<slot>` is empty, erased, missing, or invalid, LK2 falls back to the stock `boot.img` ramdisk.
 
-- When `init_boot_<slot>` contains a valid Android boot header v3/v4 ramdisk, LK2 boots using `init_boot`'s generic ramdisk (allowing a **pure GKI `boot.img`** containing only the kernel).
-- When `init_boot_<slot>` is empty, erased, missing, or invalid, LK2 **automatically falls back** to the stock `boot.img` ramdisk.
+## Prerequisites and compatibility
 
----
+### Fenrir (required)
 
-## Prerequisites & Ecosystem Compatibility
+[Fenrir](https://github.com/RapliVx/fenrir.git) disables MediaTek verified-boot signature checks (`sec_get_vfy_policy`) and replaces the stock `cert2` block with a SHA-256 wrapper tagged by `FENRIR_OID`.
 
-### 1. Fenrir (Required)
+Before writing any bytes, `patch_lk_init_boot.py` checks three conditions:
 
-[Fenrir](https://github.com/RapliVx/fenrir.git) bypasses MediaTek's verified-boot signature checks (`sec_get_vfy_policy`) and wraps `cert2` with a SHA-256 digest block identified by `FENRIR_OID`.
+- `sec_get_vfy_policy` in `lk` (and `bl2_ext` when present) matches Fenrir's patched bytes (`00008052c0035fd6`, i.e., `mov w0, #0; ret`), not stock code (`000100b4fd7bbfa9`).
+- `cert2` starts with Fenrir's wrapper prefix (`0xa0` for `OVERRIDE` or `0x03` for `WRAP`), rejecting stock X.509 RSA certificates (`0x30`).
+- `FENRIR_OID + SHA-256(lk)` inside `cert2` matches the input `lk` payload (checking both padded and unpadded `lk` end offsets).
 
-Before patching, `patch_lk_init_boot.py` verifies:
-- `sec_get_vfy_policy` in `lk` (and `bl2_ext` if present) is already patched by Fenrir (`00008052c0035fd6` = `mov w0, #0; ret`), rejecting stock code (`000100b4fd7bbfa9`).
-- `cert2` starts with Fenrir's wrapper prefix (`0xa0` for `OVERRIDE` or `0x03` for `WRAP`), rejecting stock X.509 RSA `cert2` (`0x30`).
-- The existing `FENRIR_OID + SHA-256(lk)` digest inside `cert2` matches the input `lk` payload (tested against both padded and unpadded `lk` end offsets).
+After injecting the stub and hooks, `patch_lk_init_boot.py` recomputes the `lk` SHA-256 digest and updates it inside `cert2`.
 
-After injecting the stub and hooks, the patcher automatically **recomputes and updates** the SHA-256 digest inside Fenrir's `cert2` wrapper.
+### Tachikoma (compatible)
 
-### 2. Tachikoma (Compatible)
+[Tachikoma](https://github.com/RapliVx/Tachikoma.git) patches the fastboot key check around `lk+0x00a68c`. This patcher leaves `lk+0x00a678..0x00a698` intact, so you can apply Fenrir, Tachikoma, and `lk-init-boot` in any order after Fenrir. The test suite asserts byte-for-byte preservation of that range.
 
-[Tachikoma](https://github.com/RapliVx/Tachikoma.git) patches the fastboot key check around `lk+0x00a68c`. `lk-init-boot` never modifies `lk+0x00a678..0x00a698`, so both tools can be applied in either order. (The automated test suite explicitly asserts byte-for-byte preservation of `lk+0x00a678..0x00a698`.)
+## How it works
 
----
+### LK2 memory layout and RX code cave (KJ7)
 
-## Technical Architecture & How It Works
+KJ7's `lk.img` uses MediaTek's `MKIMG` container (`magic = 0x58881688`) with a `0x200`-byte sub-image header. The `lk` payload has `dsize = 0xc6fe8` and maps to virtual base `0xffff000050f00000`:
 
-### LK2 Memory Layout & RX Code Cave (KJ7)
-
-The KJ7 `lk.img` is a MediaTek `MKIMG` container (`magic = 0x58881688`) with a `0x200`-byte sub-image header. Inside the `lk` payload (`dsize = 0xc6fe8`, linked at virtual base `0xffff000050f00000`):
-
-| Region | Offset Range (relative to `lk`) | Permissions | Notes |
+| Region | Offset range (relative to `lk`) | Permissions | Notes |
 | --- | --- | --- | --- |
 | `.text` (code) | `0x00000 .. 0x89768` | RX (`PXN=0`) | LK2 executable code |
-| `.note.gnu.property` | `0x89768 .. 0x89924` | RX (`PXN=0`) | Alignment / property note |
-| **RX zero code cave** | **`0x89940 .. 0x89fff`** | **RX (`PXN=0`)** | **`1,728` bytes (`0x6c0`) available** |
-| — Used by stub | `0x89940 .. 0x89d77` | RX (`PXN=0`) | `1,080` bytes (`0x438`) |
-| — Remaining free | `0x89d78 .. 0x89fff` | RX (`PXN=0`) | `648` bytes (`0x288`) free |
-| `.rodata` | `0x8a000 .. 0xb9fff` | RO (`PXN=1`) | Read-only strings & tables |
+| `.note.gnu.property` | `0x89768 .. 0x89924` | RX (`PXN=0`) | Alignment and property note |
+| RX zero code cave | `0x89940 .. 0x89fff` | RX (`PXN=0`) | 1,728 bytes (`0x6c0`) available |
+| Stub footprint | `0x89940 .. 0x89d77` | RX (`PXN=0`) | 1,080 bytes (`0x438`) used |
+| Remaining cave space | `0x89d78 .. 0x89fff` | RX (`PXN=0`) | 648 bytes (`0x288`) free |
+| `.rodata` | `0x8a000 .. 0xb9fff` | RO (`PXN=1`) | Read-only strings and tables |
 | `.data` / `.bss` | `0xba000 .. 0x1a2fff` | RW (`PXN=1`) | Mutable runtime data |
 
-The injected stub is assembled as a **position-independent** AArch64 binary (`adr`, relative `b`/`bl` only, zero writable globals) placed entirely inside the executable `.text` zero cave at `lk+0x089940`.
+The injected stub is position-independent AArch64 (`adr`, relative `b`/`bl` only, no writable globals) and sits strictly inside the executable `.text` zero cave starting at `lk+0x089940`.
 
----
+### Boot-time `init_boot` ramdisk loading
 
-### Part 1 — Boot-Time `init_boot` Ramdisk Loading
+In stock LK2, `boot_linux_from_storage()` calculates total ramdisk size with `get_ramdisk_size()` (`lk+0x0a338`) and copies the generic ramdisk from `boot.img` right after `vendor_ramdisk`.
 
-`boot_linux_from_storage()` normally computes total ramdisk size via `get_ramdisk_size()` (`lk+0x0a338`) and copies the generic ramdisk from `boot.img` into memory immediately after `vendor_ramdisk`.
+Two hooks redirect that path into the stub:
 
-Two hook sites redirect this flow through our stub:
-- **Hook #1 (`lk+0x00ccd0`)**: replaces `bl 0x0a338` with `bl hook_get_ramdisk_size` (`0x89940`).
-- **Hook #2 (`lk+0x00cee4..0x00cefc`)**: replaces the 7-instruction `get_boot_ramdisk_addr` + `get_boot_ramdisk_size` + `memcpy(x19, x24, w0)` block with `mov x0, x19; bl hook_copy_generic_ramdisk (0x89994); 5x nop`.
+- Hook #1 at `lk+0x00ccd0` replaces `bl 0x0a338` with `bl hook_get_ramdisk_size` (`0x89940`).
+- Hook #2 at `lk+0x00cee4..0x00cefc` replaces the 7-instruction `get_boot_ramdisk_addr` + `get_boot_ramdisk_size` + `memcpy(x19, x24, w0)` sequence with `mov x0, x19; bl hook_copy_generic_ramdisk (0x89994); 5x nop`.
 
 ```mermaid
 flowchart LR
@@ -124,37 +91,33 @@ flowchart LR
     F2 --> LINUX
 ```
 
-#### Safety & Validation Checks in `init_boot_probe()`
+Before accepting `init_boot`, `init_boot_probe()` runs seven checks. If any check fails, it returns `NULL` and LK2 falls back to the stock `boot.img` ramdisk:
 
-Before `init_boot` is used, `init_boot_probe()` enforces all of the following checks (any failure cleanly returns `NULL` and falls back to stock `boot.img` ramdisk):
+1. `get_header_version()` returns `>= 3` (only GKI v3/v4 boot layouts).
+2. `get_suffix()` returns a non-null A/B slot suffix (`_a` or `_b`) to format `init_boot%s`.
+3. `bio_open_by_label()` succeeds and `part_size >= 0x2000` (8 KiB).
+4. Reading page 0 (`0x1000` bytes) succeeds and starts with the 8-byte `ANDROID!` magic.
+5. The `init_boot` header version is `3` or `4`.
+6. `rd_size > 0` and `rd_off + rd_size <= part_size`, where `rd_off = 0x1000 + align_up(kernel_size, 0x1000)` with 64-bit carry-flag overflow protection (`adds` / `b.cs`).
+7. `vendor_ramdisk_size + rd_size + 0x400 < 0x4000000` (stays inside LK2's 64 MiB `LK_RAMDISK_SIZE` cap).
 
-1. **Boot header version**: `get_header_version() >= 3` (only v3/v4 GKI boot layouts).
-2. **Active A/B slot**: queries `get_suffix()` and formats `init_boot%s` (`init_boot_a` / `init_boot_b`).
-3. **Partition existence & minimum size**: opens via `bio_open_by_label()` and requires `part_size >= 0x2000` (8 KiB).
-4. **Android boot magic**: reads page 0 (`0x1000` bytes) and verifies the 8-byte `"ANDROID!"` magic.
-5. **`init_boot` header version**: requires `header_version == 3` or `header_version == 4`.
-6. **Non-empty ramdisk & 64-bit bounds check**: computes `rd_off = 0x1000 + align_up(kernel_size, 0x1000)`, requires `rd_size > 0`, and checks `rd_off + rd_size <= part_size` with carry-flag overflow protection (`adds` / `b.cs`).
-7. **RAM buffer limit**: verifies `vendor_ramdisk_size + rd_size + 0x400 < 0x4000000` (`64 MiB` `LK_RAMDISK_SIZE` cap).
-
-When valid, `hook_get_ramdisk_size()` logs to UART/serial:
+When `init_boot` is accepted, `hook_get_ramdisk_size()` prints this line to UART/serial:
 
 ```text
 [init_boot] active: rd=0x<rd_size> total=0x<vendor_plus_init_boot>
 ```
 
-And `hook_copy_generic_ramdisk()` allocates a 64 KiB (`0x10000`) DMA-safe bounce buffer via `malloc()`, streams the ramdisk from `init_boot_<slot>` via `bio_read()` into `dst` (aborting cleanly on short reads), frees the buffer, and closes `bdev`.
+`hook_copy_generic_ramdisk()` then allocates a 64 KiB (`0x10000`) DMA-safe bounce buffer via `malloc()`, reads `init_boot_<slot>` in chunks via `bio_read()`, copies each chunk to `dst` (stopping cleanly on a short read), frees the buffer, and closes `bdev`.
 
----
+### Fastboot `init_boot` support
 
-### Part 2 — Fastboot `init_boot` Support
+Disassembling KJ7's fastboot handlers in `device/tecno/kj7/prebuilt-images/lk.img` showed why flashing `init_boot` failed on stock LK2:
 
-Reverse-engineering KJ7's LK2 fastboot implementation (`device/tecno/kj7/prebuilt-images/lk.img`) showed:
+- `cmd_flash` (`lk+0x075d4`), `flash_raw` (`lk+0x07fc4`), `flash_sparse` (`lk+0x08180`), and `cmd_erase` (`lk+0x07730`) have no partition whitelist (`0x07c7c` always returns `1`; only private Transsion partitions `tkv` and `tranfs` are checked). All of them resolve GPT labels dynamically through `bio_open_by_label` (`0x65234`).
+- `fastboot_init()` calls `publish_attributes()` (`lk+0x06460`) at `lk+0x0059e8` (`9e020094`). That function loops over a static 9-entry table at `lk+0x8b428` (`lk`, `boot`, `vendor_boot`, `dtbo`, `md1img`, `super`, `system`, `vbmeta`, `userdata`), which omits `init_boot`.
+- Without `has-slot:init_boot`, host `fastboot flash init_boot init_boot.img` sends `flash:init_boot` with no slot suffix, and LK2 responds with `partition does not exist`.
 
-- `cmd_flash` (`lk+0x075d4`), `flash_raw` (`lk+0x07fc4`), `flash_sparse` (`lk+0x08180`), and `cmd_erase` (`lk+0x07730`) have **no partition whitelist** (`0x07c7c` unconditionally returns `1`; only private Transsion partitions `tkv` and `tranfs` are checked). All of them open any GPT partition dynamically via `bio_open_by_label` (`0x65234`).
-- However, `fastboot_init()` calls `publish_attributes()` (`lk+0x06460`) at **`lk+0x0059e8`** (`9e020094`), which iterates over a hardcoded **9-entry table** at `lk+0x8b428`: `lk`, `boot`, `vendor_boot`, `dtbo`, `md1img`, `super`, `system`, `vbmeta`, `userdata` — **`init_boot` is omitted**.
-- Because `has-slot:init_boot` is unpublished, host `fastboot flash init_boot init_boot.img` sends `flash:init_boot` without `_a`/`_b`, failing with `partition does not exist`.
-
-**Hook #3 (`lk+0x0059e8`)** redirects `bl 0x06460` to `hook_fastboot_publish` (`0x89bb8`):
+Hook #3 at `lk+0x0059e8` replaces `bl 0x06460` with `bl hook_fastboot_publish` (`0x89bb8`):
 
 ```mermaid
 flowchart LR
@@ -170,35 +133,26 @@ flowchart LR
     LOG --> DONE
 ```
 
-Because `fastboot_publish(const char *name, const char *val)` (`lk+0x04d44`) internally duplicates both strings with `strdup` (`0x684d4`), publishing from stack-formatted buffers (`sz_buf[32]`) and `.rodata` literals is completely safe. Both `bdev` handles are closed immediately after reading `*(u64 *)(bdev + 0x20)`.
+`fastboot_publish(const char *name, const char *val)` (`lk+0x04d44`) duplicates both arguments internally via `strdup` (`0x684d4`), so stack-formatted buffers (`sz_buf[32]`) and `.rodata` string literals are safe to pass. Both `bdev` handles are closed right after reading `*(u64 *)(bdev + 0x20)`.
 
----
+## Repository layout
 
-## Repository Structure
-
-| Path | Description |
+| Path | Role |
 | --- | --- |
-| [`patch_lk_init_boot.py`](patch_lk_init_boot.py) | Main CLI patcher & verifier. Parses MTK `MKIMG`, verifies Fenrir patches & `cert2`, validates hook sites & zero cave, writes the embedded stub + 3 hooks, and updates Fenrir's `cert2` SHA-256. |
-| [`src/init_boot_stub.S`](src/init_boot_stub.S) | Position-independent AArch64 assembly source for `hook_get_ramdisk_size`, `hook_copy_generic_ramdisk`, `init_boot_probe`, `hook_fastboot_publish`, and `.rodata` literals. |
+| [`patch_lk_init_boot.py`](patch_lk_init_boot.py) | CLI patcher and verifier. Parses MTK `MKIMG`, validates Fenrir patches and hook sites, injects the stub and 3 hooks, and updates Fenrir's `cert2` SHA-256. |
+| [`src/init_boot_stub.S`](src/init_boot_stub.S) | Position-independent AArch64 assembly source for `hook_get_ramdisk_size`, `hook_copy_generic_ramdisk`, `init_boot_probe`, `hook_fastboot_publish`, and `.rodata` strings. |
 | [`src/stub.ld`](src/stub.ld) | Linker script pinning the stub base to `0x89940` and defining all 17 verified KJ7 LK2 symbol offsets. |
-| [`src/build_stub.py`](src/build_stub.py) | Assembles, links, converts the stub to raw binary (`clang` + `ld.lld` + `llvm-objcopy`), checks size `<= 1,728` bytes, and prints entry offsets and hex bytes. |
-| [`tests/test_patcher.py`](tests/test_patcher.py) | Automated test suite verifying byte-for-byte stub rebuild, patching, `--verify`, re-patch/stock rejection, Tachikoma preservation, all 17 branch targets, fastboot strings, and hook disassembly. |
+| [`src/build_stub.py`](src/build_stub.py) | Builds the stub with `clang`, `ld.lld`, and `llvm-objcopy`, enforces the 1,728-byte cave limit, and prints entry addresses and hex bytes. |
+| [`tests/test_patcher.py`](tests/test_patcher.py) | Automated verification script checking stub rebuild parity, `--verify`, re-patch and stock rejection, Tachikoma preservation, branch targets, fastboot strings, and hook disassembly. |
 | [`LICENSE`](LICENSE) | Apache License 2.0. |
 
----
-
-## Usage, Flashing & Rollback
-
-### CLI Usage
+## Usage
 
 ```text
 usage: patch_lk_init_boot.py [device] <image> [-o output] [--verify]
 ```
 
-- `device`: optional target key (defaults to `kj7` when omitted).
-- `<image>`: path to a **Fenrir-patched** (and optionally Tachikoma-patched) `lk.img` / `lk.bin`.
-- `-o`, `--output`: output path (defaults to `<stem>-initboot<suffix>`).
-- `--verify`: verify an already-patched image (Fenrir checks, `cert2` SHA-256, stub bytes, and all 3 hooks) without modifying any file.
+The optional `device` argument defaults to `kj7`. Without `-o`, output is written to `<stem>-initboot<suffix>`. Passing `--verify` checks Fenrir state, `cert2` SHA-256, stub bytes, and all 3 hooks without modifying the file.
 
 ```bash
 # Patch a Fenrir-patched lk.img
@@ -208,90 +162,84 @@ python3 patch_lk_init_boot.py kj7 lk.img -o lk-initboot.img
 python3 patch_lk_init_boot.py --verify lk-initboot.img
 ```
 
-### Built-in Safety Guards
+### Pre-patch checks
 
-`patch_lk_init_boot.py` aborts without writing if any of these fail:
-- Input is not a valid MTK `MKIMG` container (`0x58881688`) containing an `lk` sub-image.
-- Fenrir `sec_get_vfy_policy` patch is missing from `lk` or `bl2_ext`.
-- `cert2` is missing, uses stock X.509 RSA framing, or fails the `FENRIR_OID` SHA-256 match.
-- Stub exceeds the RX `.text` boundary (`0x8a000`).
-- Image is already patched (prevents double-patching).
-- Any of the 3 target hook sites does not match the exact expected original instruction bytes.
-- Code cave `lk+0x089940..0x089d78` contains any non-zero byte.
+`patch_lk_init_boot.py` aborts without writing if:
 
-### Step-by-Step Flashing Guide
+- The input is not a valid MTK `MKIMG` container (`0x58881688`) with an `lk` sub-image.
+- Fenrir's `sec_get_vfy_policy` patch is absent from `lk` or `bl2_ext`.
+- `cert2` is missing, still carries stock X.509 RSA framing, or fails the `FENRIR_OID` SHA-256 check.
+- The stub would cross the RX `.text` boundary at `0x8a000`.
+- The image already contains this patch (blocks double-patching).
+- Any of the 3 hook sites differs from the expected original instruction bytes.
+- The code cave `lk+0x089940..0x089d78` contains non-zero bytes.
 
-1. **Back up both stock/current `lk` slots from a rooted Android shell:**
-   ```bash
-   dd if=/dev/block/by-name/lk_a of=/sdcard/lk_a_backup.img
-   dd if=/dev/block/by-name/lk_b of=/sdcard/lk_b_backup.img
-   ```
-   Copy both backups to your PC before flashing.
+### Flashing and testing
 
-2. **Patch and verify your Fenrir-patched `lk.img`:**
-   ```bash
-   python3 patch_lk_init_boot.py kj7 lk.img -o lk-initboot.img
-   python3 patch_lk_init_boot.py --verify lk-initboot.img
-   ```
+Back up both `lk` slots from a rooted Android shell and copy the backups off the phone:
 
-3. **Flash to one slot first (recommended for safe testing):**
-   ```bash
-   fastboot flash lk_a lk-initboot.img
-   fastboot reboot bootloader
-   ```
+```bash
+dd if=/dev/block/by-name/lk_a of=/sdcard/lk_a_backup.img
+dd if=/dev/block/by-name/lk_b of=/sdcard/lk_b_backup.img
+```
 
-4. **Verify fastboot publishes `init_boot` variables:**
-   ```bash
-   fastboot getvar has-slot:init_boot
-   # Expected: has-slot:init_boot: yes
+Patch and verify the Fenrir-patched image, then flash one slot first to test safely:
 
-   fastboot getvar partition-size:init_boot_a
-   # Expected: partition-size:init_boot_a: 0x800000 (8 MiB)
+```bash
+python3 patch_lk_init_boot.py kj7 lk.img -o lk-initboot.img
+python3 patch_lk_init_boot.py --verify lk-initboot.img
+fastboot flash lk_a lk-initboot.img
+fastboot reboot bootloader
+```
 
-   fastboot getvar partition-type:init_boot_a
-   # Expected: partition-type:init_boot_a: raw
-   ```
+Check that LK2 publishes the `init_boot` fastboot variables:
 
-5. **Flash or erase `init_boot` normally:**
-   ```bash
-   # Flash active slot
-   fastboot flash init_boot init_boot.img
+```bash
+fastboot getvar has-slot:init_boot
+# has-slot:init_boot: yes
 
-   # Flash both slots
-   fastboot flash --slot=all init_boot init_boot.img
+fastboot getvar partition-size:init_boot_a
+# partition-size:init_boot_a: 0x800000
 
-   # Erase (triggers automatic fallback to boot.img ramdisk)
-   fastboot erase init_boot
-   ```
+fastboot getvar partition-type:init_boot_a
+# partition-type:init_boot_a: raw
+```
 
-### Rollback & Recovery
+Once verified, flash or erase `init_boot` like any other slotted partition:
 
-- **Return to legacy `boot.img` ramdisk without restoring `lk`**: simply run `fastboot erase init_boot` (or `fastboot erase init_boot_a` / `init_boot_b`). With `init_boot` zeroed, `init_boot_probe()` automatically falls back to `boot.img`'s ramdisk.
-- **Restore original `lk`**: flash your backup back via `fastboot flash lk_a lk_a_backup.img` (or switch to the untouched slot if you only flashed one slot).
+```bash
+fastboot flash init_boot init_boot.img
+fastboot flash --slot=all init_boot init_boot.img
+fastboot erase init_boot
+```
 
----
+### Rollback
 
-## KJ7 Reference Tables
+To return to loading the generic ramdisk from `boot.img` while keeping the patched `lk`, erase `init_boot` (`fastboot erase init_boot`, or target `init_boot_a` / `init_boot_b`). With `init_boot` empty, `init_boot_probe()` automatically falls back to `boot.img`.
 
-### Hook Table
+To restore the previous bootloader, flash your backup image back (`fastboot flash lk_a lk_a_backup.img`) or switch back to the untouched slot.
 
-| Address (relative to `lk`) | Original Bytes | Patched Instruction(s) | Purpose |
+## KJ7 reference tables
+
+### Hook table
+
+| Address (relative to `lk`) | Original bytes | Patched instruction(s) | Purpose |
 | --- | --- | --- | --- |
 | `0x0059e8` | `9e020094` (`bl 0x06460`) | `bl 0x89bb8` | Hook #3: wrap `publish_attributes()` to publish `init_boot` fastboot vars |
 | `0x00ccd0` | `9af5ff97` (`bl 0x0a338`) | `bl 0x89940` | Hook #1: override `get_ramdisk_size()` when `init_boot` is valid |
 | `0x00cee4 .. 0x00cefc` | `get_boot_ramdisk_addr` + `size` + `memcpy` | `mov x0, x19; bl 0x89994; 5x nop` | Hook #2: stream `init_boot` ramdisk or fall back to `boot.img` |
-| `0x089940 .. 0x089d77` | `0x00` zero padding | PIC AArch64 stub + `.rodata` | `1,080` / `1,728` bytes inside RX `.text` cave (`648` bytes free) |
+| `0x089940 .. 0x089d77` | `0x00` zero padding | PIC AArch64 stub + `.rodata` | 1,080 / 1,728 bytes inside RX `.text` cave (648 bytes free) |
 
-### Injected Stub Entry Points
+### Stub entry points
 
-| Symbol | Address (relative to `lk`) | Offset in Cave |
+| Symbol | Address (relative to `lk`) | Offset in cave |
 | --- | --- | --- |
 | `hook_get_ramdisk_size` | `0x89940` | `+0x000` |
 | `hook_copy_generic_ramdisk` | `0x89994` | `+0x054` |
 | `init_boot_probe` | `0x89a78` | `+0x138` |
 | `hook_fastboot_publish` | `0x89bb8` | `+0x278` |
 
-### Verified LK2 Symbols
+### Verified LK2 symbols
 
 | Offset | Symbol | Role |
 | --- | --- | --- |
@@ -313,58 +261,42 @@ python3 patch_lk_init_boot.py --verify lk-initboot.img
 | `0x68188` | `memcpy(dst, src, n)` | Copies memory |
 | `0x68638` | `memcmp(a, b, n)` | Compares memory |
 
----
+## Building and testing
 
-## Building from Source & Automated Verification
-
-### Requirements
-
-- `clang` (with AArch64 target support)
-- `ld.lld`
-- `llvm-objcopy`
-- `llvm-objdump`
-- `python3`
-
-### Commands
+Requires `clang` (AArch64 target), `ld.lld`, `llvm-objcopy`, `llvm-objdump`, and `python3`.
 
 ```bash
-# Rebuild the stub and print entry points + hex bytes
+# Rebuild the stub and print entry offsets + hex bytes
 python3 src/build_stub.py
 
-# Run the full automated verification suite against a Fenrir-patched lk.img
+# Run the automated verification suite against a Fenrir-patched lk.img
 python3 tests/test_patcher.py /path/to/fenrir-lk.img
 ```
 
-`tests/test_patcher.py` verifies:
-1. Freshly assembled `src/init_boot_stub.S` matches `KJ7_STUB_HEX` byte-for-byte and all 3 entry symbols match `patch_lk_init_boot.py`.
-2. All 5 fastboot variable strings (`has-slot:init_boot`, `partition-size:init_boot_{a,b}`, `partition-type:init_boot_{a,b}`) exist in the stub.
-3. Patching succeeds on a temporary copy and `--verify` passes.
-4. Re-patching an already-patched image is rejected.
+`tests/test_patcher.py` checks:
+
+1. Assembling `src/init_boot_stub.S` matches `KJ7_STUB_HEX` byte-for-byte, and all 3 entry symbols match `patch_lk_init_boot.py`.
+2. All 5 fastboot variable strings (`has-slot:init_boot`, `partition-size:init_boot_{a,b}`, `partition-type:init_boot_{a,b}`) appear in the stub.
+3. Patching a temporary copy succeeds and `--verify` passes.
+4. Re-patching an already-patched image fails cleanly.
 5. Stock (non-Fenrir) images are rejected.
-6. Tachikoma's fastboot-key region (`lk+0x00a678..0x00a698`) is byte-identical.
-7. Disassembly of the stub contains no `udf`/`<unknown>` instructions and every external branch target is in the 17-symbol allowlist.
-8. Disassembly of Hook #1 (`0x00ccd0`), Hook #2 (`0x00cee4..0x00cefc`), and Hook #3 (`0x0059e8`) is valid and branches to the expected entry points.
+6. Tachikoma's fastboot-key region (`lk+0x00a678..0x00a698`) is unchanged.
+7. Disassembling the stub finds no `udf` or `<unknown>` instructions, and every external branch target belongs to the 17-symbol allowlist.
+8. Disassembling Hook #1 (`0x00ccd0`), Hook #2 (`0x00cee4..0x00cefc`), and Hook #3 (`0x0059e8`) is valid and branches to the expected entry points.
 
----
+## Porting to other MediaTek LK2 devices
 
-## Porting to Other MediaTek LK2 Devices
+To add another entry to `DEVICES` in `patch_lk_init_boot.py`:
 
-To add another device key to `DEVICES` in `patch_lk_init_boot.py`:
+1. Confirm the bootloader is AArch64 LK2 and find an aligned zero cave inside an executable RX `.text` page.
+2. Verify all 17 LK2 symbol offsets for that binary in `src/stub.ld`.
+3. Find the 3 hook sites: the `publish_attributes()` call inside `fastboot_init()`, the `get_ramdisk_size()` call inside `boot_linux_from_storage()`, and the generic ramdisk `memcpy()` block inside `boot_linux_from_storage()`.
+4. Confirm the `bdev->total_size` field offset (`0x20` on KJ7) and the `LK_RAMDISK_SIZE` limit (`0x4000000` on KJ7).
+5. Rebuild with `src/build_stub.py`, add the device config to `patch_lk_init_boot.py`, and run `tests/test_patcher.py`.
 
-1. Confirm the device uses AArch64 LK2 and locate an aligned zero-filled cave inside an executable RX `.text` page.
-2. Verify all 17 LK2 function offsets for that bootloader binary in `src/stub.ld`.
-3. Locate the three hook sites:
-   - `site_fb_off`: call to `publish_attributes()` inside `fastboot_init()`.
-   - `site_size_off`: call to `get_ramdisk_size()` inside `boot_linux_from_storage()`.
-   - `site_copy_off`: generic ramdisk `memcpy()` block inside `boot_linux_from_storage()`.
-4. Confirm the `bdev->total_size` field offset (`0x20` on KJ7) and `LK_RAMDISK_SIZE` cap (`0x4000000` on KJ7).
-5. Rebuild with `src/build_stub.py`, add the device entry to `patch_lk_init_boot.py`, and run `tests/test_patcher.py`.
+## Credits and license
 
----
+- [Fenrir](https://github.com/RapliVx/fenrir.git): Transsion MediaTek LK signature and `cert2` bypass.
+- [Tachikoma](https://github.com/RapliVx/Tachikoma.git): LK2 fastboot-key helper and safety model reference.
 
-## Credits & License
-
-- [Fenrir](https://github.com/RapliVx/fenrir.git) — Transsion MediaTek LK signature & `cert2` bypass.
-- [Tachikoma](https://github.com/RapliVx/Tachikoma.git) — LK2 fastboot-key helper and safety model reference.
-
-Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE).
+Licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE).
